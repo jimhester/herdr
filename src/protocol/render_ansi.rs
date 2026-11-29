@@ -137,6 +137,64 @@ impl BlitEncoder {
         self.last_frame = Some(frame);
     }
 
+    /// Forgets what the host shows in a cell rectangle (cells, not pixels), so the next
+    /// diff rewrites every cell there. Used to erase non-text pixels (sixel) that the
+    /// text diff cannot see.
+    pub(crate) fn invalidate_rect(&mut self, x: u16, y: u16, width: u16, height: u16) {
+        let Some(last) = self.last_frame.as_mut() else {
+            return;
+        };
+        let frame_width = usize::from(last.width);
+        let right = usize::from(x.saturating_add(width)).min(frame_width);
+        let bottom = usize::from(y.saturating_add(height)).min(usize::from(last.height));
+        for row in usize::from(y)..bottom {
+            let range = row * frame_width + usize::from(x)..row * frame_width + right;
+            for cell in last.cells.get_mut(range).into_iter().flatten() {
+                *cell = CellData {
+                    symbol: "\u{1}".to_owned(),
+                    fg: 0,
+                    bg: 0,
+                    modifier: 0,
+                    skip: false,
+                    hyperlink: Some(u32::MAX),
+                };
+            }
+        }
+    }
+
+    /// Whether encoding `frame` would rewrite any cell in the rectangle, or the one
+    /// column left of it (a changed wide glyph there spills into the rectangle).
+    /// Conservative: true when there is no comparable previous frame.
+    pub(crate) fn rect_will_change(
+        &self,
+        frame: &FrameData,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    ) -> bool {
+        let Some(last) = self.last_frame.as_ref() else {
+            return true;
+        };
+        if last.width != frame.width || last.height != frame.height {
+            return true;
+        }
+        let frame_width = usize::from(frame.width);
+        let left = usize::from(x.saturating_sub(1));
+        let right = usize::from(x.saturating_add(width)).min(frame_width);
+        let bottom = usize::from(y.saturating_add(height)).min(usize::from(frame.height));
+        (usize::from(y)..bottom).any(|row| {
+            let range = row * frame_width + left..row * frame_width + right;
+            match (frame.cells.get(range.clone()), last.cells.get(range)) {
+                (Some(cells), Some(previous)) => cells
+                    .iter()
+                    .zip(previous)
+                    .any(|(cell, previous)| !cell.skip && !cells_equal(cell, previous)),
+                _ => true,
+            }
+        })
+    }
+
     pub(crate) fn is_current(&self, frame: &FrameData) -> bool {
         self.last_frame.as_ref() == Some(frame)
     }

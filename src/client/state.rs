@@ -49,6 +49,8 @@ pub(super) struct ClientState {
     pub(super) reported_cell_size: (u32, u32),
     pub(super) sound_config: crate::config::SoundConfig,
     pub(super) kitty_graphics_enabled: bool,
+    /// Present only with `terminal.graphics_protocol = "sixel"`; replaces all Kitty output.
+    pub(super) sixel: Option<sixel_output::SixelPresenter>,
     pub(super) pixel_geometry_enabled: bool,
     pub(super) pixel_geometry_exact: bool,
     /// The host's answer to the SGR pixel mouse probe; None when unknown.
@@ -118,6 +120,7 @@ impl ClientState {
             reported_cell_size: (0, 0),
             sound_config: Default::default(),
             kitty_graphics_enabled: false,
+            sixel: None,
             pixel_geometry_enabled: false,
             pixel_geometry_exact: false,
             host_sgr_pixel_mouse: None,
@@ -225,6 +228,9 @@ impl ClientState {
 
     #[cfg(unix)]
     pub(super) fn queue_native_image_cleanup(&mut self, image_id: u32) {
+        if self.sixel.is_some() {
+            return;
+        }
         crate::kitty_graphics::encode_delete_image(&mut self.pending_native_cleanup, image_id);
     }
 
@@ -314,7 +320,11 @@ impl ClientState {
     }
 
     pub(super) fn present_graphics(&mut self, graphics: &[u8]) {
-        if self.presentation_frozen || graphics.is_empty() || !self.kitty_graphics_enabled {
+        if self.presentation_frozen
+            || graphics.is_empty()
+            || !self.kitty_graphics_enabled
+            || self.sixel.is_some()
+        {
             return;
         }
         let mut stdout = io::stdout();
@@ -329,6 +339,8 @@ impl ClientState {
         if self.presentation_frozen
             || self.repaint_pending
             || (self.kitty_graphics_enabled && !self.pending_native_cleanup.is_empty())
+            // Row patches rewrite text without telling the sixel presenter which cells.
+            || self.sixel.as_ref().is_some_and(sixel_output::SixelPresenter::has_drawn)
         {
             crate::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
@@ -575,16 +587,44 @@ impl ClientState {
         } else {
             frame_data
         };
+        let mut graphics = graphics;
+        let sixel_pieces = self
+            .sixel
+            .is_some()
+            .then(|| graphics.sixel.take().unwrap_or_default());
+        let sixel_fitted = sixel_pieces
+            .as_deref()
+            .map(|pieces| sixel_output::SixelPresenter::fit(pieces, &frame_data));
+        if let (Some(fitted), Some(presenter)) = (&sixel_fitted, &self.sixel) {
+            presenter.retire_gone(fitted, &mut self.blit_encoder);
+        }
         let encoded = if self.draw_host_cursor {
             self.blit_encoder
                 .encode_with_suppressed_visible_cursor(&frame_data, self.repaint_pending)
         } else {
             self.blit_encoder.encode(&frame_data, self.repaint_pending)
         };
+        let sixel_plan = match (sixel_fitted, &self.sixel) {
+            (Some(fitted), Some(presenter)) => {
+                let mut plan =
+                    presenter.plan(fitted, &frame_data, &self.blit_encoder, encoded.full);
+                // The sixel backend never emits Kitty commands, even from legacy frames.
+                graphics.operations.clear();
+                graphics.push_bytes(std::mem::take(&mut plan.bytes));
+                Some(plan)
+            }
+            _ => None,
+        };
         if let Err(error) = self.write_composed_output(writer, &encoded.bytes, graphics) {
             tracing::warn!(%error, "failed to present client frame");
             self.repaint_pending = true;
+            if let Some(presenter) = &mut self.sixel {
+                presenter.reset();
+            }
             return false;
+        }
+        if let (Some(plan), Some(presenter)) = (sixel_plan, &mut self.sixel) {
+            presenter.commit(plan);
         }
         self.blit_encoder.commit(frame_data, encoded);
         self.repaint_pending = false;
@@ -856,5 +896,208 @@ mod native_cleanup_tests {
             String::from_utf8(output).unwrap().matches("a=d,").count(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod sixel_tests {
+    use super::*;
+    use crate::kitty_graphics::sixel::test_piece;
+    use crate::kitty_graphics::GraphicsOutput;
+    use crate::protocol::{CellData, FrameData};
+    use ratatui::layout::Rect;
+
+    const WIDTH: u16 = 20;
+    const HEIGHT: u16 = 8;
+
+    fn frame(marks: &[(u16, u16)]) -> FrameData {
+        let cells = (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .map(|position| CellData {
+                symbol: if marks.contains(&position) { "x" } else { " " }.to_owned(),
+                fg: 0,
+                bg: 0,
+                modifier: 0,
+                skip: false,
+                hyperlink: None,
+            })
+            .collect();
+        FrameData {
+            cells,
+            width: WIDTH,
+            height: HEIGHT,
+            cursor: None,
+            hyperlinks: Vec::new(),
+            graphics: Vec::new(),
+        }
+    }
+
+    fn composed(
+        frame: FrameData,
+        pieces: Vec<crate::kitty_graphics::sixel::SixelPiece>,
+    ) -> frame_output::ComposedFrame {
+        frame_output::ComposedFrame {
+            frame,
+            graphics: GraphicsOutput {
+                sixel: Some(pieces),
+                ..GraphicsOutput::default()
+            },
+        }
+    }
+
+    fn state() -> ClientState {
+        let mut state = ClientState::test_new();
+        state.kitty_graphics_enabled = true;
+        state.sixel = Some(sixel_output::SixelPresenter::default());
+        state
+    }
+
+    fn present(
+        state: &mut ClientState,
+        frame: FrameData,
+        pieces: Vec<crate::kitty_graphics::sixel::SixelPiece>,
+    ) -> String {
+        let mut out = Vec::new();
+        assert!(state.try_present_frame_to(&mut out, composed(frame, pieces)));
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Only the frame envelope and cursor state: no cell text, no sixel.
+    fn idle(out: &str) -> bool {
+        !out.contains(DCS) && !out.contains(' ')
+    }
+
+    fn count(haystack: &str, needle: &str) -> usize {
+        haystack.matches(needle).count()
+    }
+
+    const DCS: &str = "\x1bP0;1;0q";
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    #[test]
+    fn new_piece_is_emitted_once_inside_the_save_restore_window() {
+        let mut state = state();
+        let piece = test_piece(Rect::new(2, 1, 3, 2), RED, 1);
+        let first = present(&mut state, frame(&[]), vec![piece.clone()]);
+        assert_eq!(count(&first, DCS), 1);
+        let save = first.find("\x1b7").unwrap();
+        let cup = first.find("\x1b[2;3H\x1bP").unwrap();
+        let restore = first.rfind("\x1b8").unwrap();
+        assert!(save < cup && cup < restore);
+        assert!(!first.contains("\x1b_G"));
+        // Unchanged frame and piece: nothing at all.
+        assert!(idle(&present(&mut state, frame(&[]), vec![piece])));
+    }
+
+    #[test]
+    fn text_changes_inside_the_rect_reemit_but_outside_do_not() {
+        let mut state = state();
+        let piece = test_piece(Rect::new(2, 1, 3, 2), RED, 1);
+        present(&mut state, frame(&[]), vec![piece.clone()]);
+        let outside = present(&mut state, frame(&[(10, 5)]), vec![piece.clone()]);
+        assert_eq!(count(&outside, DCS), 0);
+        let inside = present(&mut state, frame(&[(10, 5), (3, 2)]), vec![piece]);
+        assert_eq!(count(&inside, DCS), 1);
+    }
+
+    #[test]
+    fn changed_piece_is_emitted_again() {
+        let mut state = state();
+        present(
+            &mut state,
+            frame(&[]),
+            vec![test_piece(Rect::new(2, 1, 3, 2), RED, 1)],
+        );
+        let out = present(
+            &mut state,
+            frame(&[]),
+            vec![test_piece(Rect::new(2, 1, 3, 2), RED, 2)],
+        );
+        assert_eq!(count(&out, DCS), 1);
+    }
+
+    #[test]
+    fn vanished_piece_cells_are_repainted_with_text() {
+        let mut state = state();
+        let piece = test_piece(Rect::new(2, 1, 3, 2), RED, 1);
+        present(&mut state, frame(&[]), vec![piece]);
+        let out = present(&mut state, frame(&[]), Vec::new());
+        assert_eq!(count(&out, DCS), 0);
+        // All six vacated cells are rewritten, nothing else.
+        assert_eq!(out.matches(' ').count(), 6, "{out:?}");
+        assert!(out.contains("\x1b[2;3H"));
+        assert!(out.contains("\x1b[3;3H"));
+        assert!(idle(&present(&mut state, frame(&[]), Vec::new())));
+    }
+
+    #[test]
+    fn moved_piece_repaints_old_cells_and_draws_at_the_new_position() {
+        let mut state = state();
+        present(
+            &mut state,
+            frame(&[]),
+            vec![test_piece(Rect::new(2, 1, 3, 2), RED, 1)],
+        );
+        let out = present(
+            &mut state,
+            frame(&[]),
+            vec![test_piece(Rect::new(10, 3, 3, 2), RED, 1)],
+        );
+        assert_eq!(count(&out, DCS), 1);
+        assert!(out.contains("\x1b[4;11H\x1bP"));
+        assert!(out.contains("\x1b[2;3H"), "old cells repainted: {out:?}");
+        // The text repaint comes before the sixel so the sixel is not erased.
+        assert!(out.find("\x1b[2;3H").unwrap() < out.find(DCS).unwrap());
+    }
+
+    #[test]
+    fn full_redraw_reemits_every_piece() {
+        let mut state = state();
+        let pieces = vec![
+            test_piece(Rect::new(2, 1, 3, 2), RED, 1),
+            test_piece(Rect::new(10, 1, 3, 2), RED, 2),
+        ];
+        present(&mut state, frame(&[]), pieces.clone());
+        state.repaint_pending = true;
+        assert_eq!(count(&present(&mut state, frame(&[]), pieces), DCS), 2);
+    }
+
+    #[test]
+    fn pieces_never_reach_the_last_screen_row() {
+        let mut state = state();
+        // Rows 5..=7 would touch the last row (7): keep rows 5 and 6 only.
+        let touching = test_piece(Rect::new(0, 5, 2, 3), RED, 1);
+        let out = present(&mut state, frame(&[]), vec![touching]);
+        // 2 columns x 2 px, 2 rows x 2 px.
+        assert!(out.contains("\"1;1;4;4"), "{out:?}");
+        // A piece wholly on the last row is dropped.
+        let mut state = self::state();
+        let last_row = test_piece(Rect::new(0, 7, 2, 1), RED, 1);
+        assert_eq!(
+            count(&present(&mut state, frame(&[]), vec![last_row]), DCS),
+            0
+        );
+        // A piece ending exactly one row above the bottom is untouched.
+        let mut state = self::state();
+        let safe = test_piece(Rect::new(0, 5, 2, 2), RED, 1);
+        let out = present(&mut state, frame(&[]), vec![safe]);
+        assert!(out.contains("\"1;1;4;4"), "{out:?}");
+    }
+
+    #[test]
+    fn sixel_backend_drops_kitty_bytes() {
+        let mut state = state();
+        let mut composed = composed(frame(&[]), Vec::new());
+        composed
+            .graphics
+            .push_bytes(b"\x1b_Ga=d,d=I,i=1,q=2;\x1b\\".to_vec());
+        let mut out = Vec::new();
+        assert!(state.try_present_frame_to(&mut out, composed));
+        assert!(!String::from_utf8(out).unwrap().contains("\x1b_G"));
+        #[cfg(unix)]
+        {
+            state.queue_native_image_cleanup(5);
+            assert!(state.pending_native_cleanup.is_empty());
+        }
     }
 }

@@ -219,11 +219,17 @@ pub(crate) struct ClientState {
     reset_pending: bool,
     stale_images: Vec<u32>,
     forced_delete_images: Vec<u32>,
+    /// Emit sixel pieces instead of Kitty graphics commands.
+    sixel: bool,
 }
 
 impl ClientState {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn set_sixel(&mut self, sixel: bool) {
+        self.sixel = sixel;
     }
 
     fn image_id(&self, key: &SurfaceGraphicsAssetKey) -> u32 {
@@ -324,6 +330,12 @@ impl ClientState {
     }
 
     pub(crate) fn take_pending_cleanup(&mut self) -> Vec<u8> {
+        if self.sixel {
+            // Sixel leaves nothing on the host to delete; the client repaints cells instead.
+            self.reset_pending = false;
+            self.forced_delete_images.clear();
+            return Vec::new();
+        }
         let mut bytes = if self.reset_pending {
             self.reset_pending = false;
             self.stale_images.clear();
@@ -485,6 +497,15 @@ impl ClientState {
         cell_size: HostCellSize,
         occlusion: &Occlusion,
     ) -> GraphicsOutput {
+        if self.sixel {
+            return self.encode_sixel_output(
+                visibility,
+                main_origin,
+                popup_origin,
+                cell_size,
+                occlusion,
+            );
+        }
         let mut bytes = self.take_pending_cleanup();
         self.stale_images.sort_unstable();
         self.stale_images.dedup();
@@ -512,9 +533,61 @@ impl ClientState {
                     .map(|origin| (placement, origin))
             })
             .collect::<Vec<_>>();
-        let pieces = occlusion.frame_pieces(&visible);
-        let this = &*self;
-        let placements = visible
+        let placements = self.host_pieces(&visible, cell_size, occlusion);
+        let mut output = GraphicsOutput::from_bytes(bytes);
+        self.host.request_placement_replay();
+        output.extend(encode_graphics_output(&mut self.host, &placements));
+        output
+    }
+
+    /// Sixel counterpart of the Kitty path: no host-side images, so nothing is uploaded or
+    /// deleted. Hands the client every visible piece whose pixels are local.
+    fn encode_sixel_output(
+        &mut self,
+        visibility: Visibility,
+        main_origin: (u16, u16),
+        popup_origin: Option<(u16, u16)>,
+        cell_size: HostCellSize,
+        occlusion: &Occlusion,
+    ) -> GraphicsOutput {
+        self.stale_images.clear();
+        let empty = GraphicsOutput {
+            sixel: Some(Vec::new()),
+            ..GraphicsOutput::default()
+        };
+        if !cell_size.is_known() || self.scope.is_empty() {
+            return empty;
+        }
+        let visible = self
+            .display_scene
+            .placements
+            .iter()
+            .filter_map(|placement| {
+                client_placement_origin(placement, visibility, main_origin, popup_origin)
+                    .map(|origin| (placement, origin))
+            })
+            .collect::<Vec<_>>();
+        let placements = self.host_pieces(&visible, cell_size, occlusion);
+        GraphicsOutput {
+            sixel: Some(
+                placements
+                    .iter()
+                    .filter_map(super::sixel::piece_from_placement)
+                    .collect(),
+            ),
+            ..GraphicsOutput::default()
+        }
+    }
+
+    fn host_pieces(
+        &self,
+        visible: &[(&SurfaceGraphicsPlacement, (u16, u16))],
+        cell_size: HostCellSize,
+        occlusion: &Occlusion,
+    ) -> Vec<HostPlacement> {
+        let pieces = occlusion.frame_pieces(visible);
+        let this = self;
+        visible
             .iter()
             .zip(pieces)
             .flat_map(|(&(placement, origin), pieces)| {
@@ -532,11 +605,7 @@ impl ClientState {
                     host
                 })
             })
-            .collect::<Vec<_>>();
-        let mut output = GraphicsOutput::from_bytes(bytes);
-        self.host.request_placement_replay();
-        output.extend(encode_graphics_output(&mut self.host, &placements));
-        output
+            .collect::<Vec<_>>()
     }
 }
 
@@ -1188,6 +1257,33 @@ mod tests {
         assert!(bytes.contains("a=t,t=d"), "{bytes:?}");
         assert!(bytes.contains("a=p,"), "{bytes:?}");
         assert!(bytes.contains("\u{1b}[7;13H"), "{bytes:?}");
+    }
+
+    #[test]
+    fn sixel_backend_yields_pieces_and_no_kitty_bytes() {
+        let mut state = ClientState::default();
+        state.set_sixel(true);
+        state.set_scope("sixel");
+        let image = asset(
+            SurfaceGraphicsTarget::Pane {
+                pane_id: "pane".into(),
+            },
+            1,
+            vec![1, 2, 3, 255],
+        );
+        state.set_scene(scene(image, 2, 1));
+        let cell = HostCellSize {
+            width_px: 8,
+            height_px: 16,
+        };
+        assert!(state.take_pending_cleanup().is_empty());
+        let output =
+            state.encode_output(Visibility::Main, (10, 5), None, cell, &Occlusion::default());
+        assert!(output.operations.is_empty());
+        let pieces = output.sixel.expect("sixel pieces");
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].key.rect, Rect::new(12, 6, 1, 1));
+        assert!(state.host.images.is_empty());
     }
 
     #[test]

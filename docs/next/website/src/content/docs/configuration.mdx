@@ -546,6 +546,15 @@ kitty_graphics = false
 
 The legacy `experimental.kitty_graphics` setting remains accepted for existing configurations. `terminal.kitty_graphics` takes precedence when both are set.
 
+For outer terminals that support sixel but not Kitty graphics, such as Windows Terminal, draw pane images as sixel instead:
+
+```toml
+[terminal]
+graphics_protocol = "sixel"
+```
+
+Applications inside panes keep using the Kitty graphics protocol; only the final output to the outer terminal changes. Sixel pixels live in terminal cells, so Herdr redraws an image whenever text is written over its cells and repaints the cells an image leaves behind. Images are limited to 216 colors plus a grey ramp, and Herdr never lets one reach the last screen row, because that makes many terminals scroll. `terminal.kitty_graphics` must stay enabled. There is no auto-detection; the default is `"kitty"`.
+
 Changing this setting requires restarting the affected Herdr server or reattaching the client. In remote sessions, the server's setting controls Kitty graphics parsing, while the local client's setting controls output to the outer terminal.
 
 ## Agent session restore

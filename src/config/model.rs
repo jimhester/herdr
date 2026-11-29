@@ -249,6 +249,15 @@ pub enum ShellModeConfig {
     NonLogin,
 }
 
+/// Host-terminal image encoding used for pane images.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicsProtocolConfig {
+    #[default]
+    Kitty,
+    Sixel,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -260,6 +269,9 @@ pub struct TerminalConfig {
     pub new_cwd: NewTerminalCwdConfig,
     /// Render Kitty graphics in compatible outer terminals. Default: true.
     pub kitty_graphics: Option<bool>,
+    /// Encoding used to draw pane images in the outer terminal: "kitty" or "sixel".
+    /// Default: "kitty".
+    pub graphics_protocol: GraphicsProtocolConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2038,6 +2050,26 @@ pane_history = true
         let config: Config = toml::from_str(toml).unwrap();
 
         assert!(config.experimental.pane_history);
+    }
+
+    #[test]
+    fn graphics_protocol_defaults_to_kitty_and_accepts_sixel() {
+        assert_eq!(
+            Config::default().terminal.graphics_protocol,
+            GraphicsProtocolConfig::Kitty
+        );
+        let config: Config = toml::from_str(
+            r#"
+[terminal]
+graphics_protocol = "sixel"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.terminal.graphics_protocol,
+            GraphicsProtocolConfig::Sixel
+        );
+        assert!(toml::from_str::<Config>("[terminal]\ngraphics_protocol = \"bogus\"\n").is_err());
     }
 
     #[test]

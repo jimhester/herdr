@@ -33,6 +33,7 @@ mod loop_config;
 mod notifications;
 mod shell;
 mod shell_runtime;
+mod sixel_output;
 mod startup;
 mod state;
 mod terminal_geometry;
@@ -218,6 +219,9 @@ fn run_client_with_mode(
         redraw_on_focus_gained,
         host_cursor,
         kitty_graphics_enabled,
+        graphics_sixel: kitty_graphics_enabled
+            && loaded_config.config.terminal.graphics_protocol
+                == crate::config::GraphicsProtocolConfig::Sixel,
         pixel_geometry_enabled,
         pixel_geometry_fallback: kitty_graphics_enabled,
         mouse_capture_active: mouse_capture,
@@ -469,6 +473,9 @@ async fn run_client_loop(
         reported_cell_size: (initial_cell_width_px, initial_cell_height_px),
         sound_config: config.sound_config,
         kitty_graphics_enabled: config.kitty_graphics_enabled,
+        sixel: config
+            .graphics_sixel
+            .then(sixel_output::SixelPresenter::default),
         pixel_geometry_enabled: config.pixel_geometry_enabled,
         pixel_geometry_exact: initial_pixel_geometry_exact,
         host_sgr_pixel_mouse: config.host_sgr_pixel_mouse,
@@ -1633,7 +1640,7 @@ async fn run_client_loop(
                         let _ = stdout.flush();
                     }
                     ServerMessage::Graphics { bytes } => {
-                        if state.kitty_graphics_enabled {
+                        if state.kitty_graphics_enabled && state.sixel.is_none() {
                             record_received_kitty_graphics(&bytes);
                             let mut stdout = io::stdout();
                             let _ = stdout.write_all(&bytes);
@@ -1716,6 +1723,9 @@ async fn run_client_loop(
                                 });
                             let valid = retirement != RetiredDirectGraphicsMatch::Saturated
                                 && state.kitty_graphics_enabled
+                                // Sixel hosts cannot take Kitty file transfers; refusing
+                                // makes the server fall back to inline image delivery.
+                                && state.sixel.is_none()
                                 && native_valid
                                 && surface_asset_valid
                                 && usize::try_from(expected_len).ok().is_some_and(|len| {

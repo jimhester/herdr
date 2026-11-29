@@ -12,6 +12,9 @@ pub(crate) enum GraphicsOperation {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GraphicsOutput {
     pub(crate) operations: Vec<GraphicsOperation>,
+    /// Sixel backend only: every image piece visible in this frame. The client decides
+    /// which ones to emit, because sixel pixels share cells with text.
+    pub(crate) sixel: Option<Vec<super::sixel::SixelPiece>>,
 }
 
 impl GraphicsOutput {
@@ -33,6 +36,9 @@ impl GraphicsOutput {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.operations.extend(other.operations);
+        if other.sixel.is_some() {
+            self.sixel = other.sixel;
+        }
     }
 
     #[cfg(test)]

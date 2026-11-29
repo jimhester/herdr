@@ -446,6 +446,16 @@
           "type": "boolean",
           "default": "true",
           "description": "Render pane images in Kitty graphics-compatible outer terminals. Applications use the standard Kitty graphics protocol through pane terminal output; the external socket pane-overlay API is no longer available. Set false to disable graphics rendering. Restart the server or reattach the client after changing it. In remote sessions, server configuration controls Kitty graphics parsing while local client configuration controls outer-terminal output."
+        },
+        {
+          "key": "terminal.graphics_protocol",
+          "type": "enum",
+          "default": "\"kitty\"",
+          "description": "Encoding used to draw pane images in the outer terminal. \"kitty\" uses the Kitty graphics protocol. \"sixel\" converts pane images to sixel for terminals such as Windows Terminal that support sixel but not Kitty graphics; sixel images are redrawn whenever text overwrites their cells and are never drawn on the last screen row. Requires terminal.kitty_graphics to stay enabled. Restart the server or reattach the client after changing it.",
+          "values": [
+            "kitty",
+            "sixel"
+          ]
         }
       ]
     },
